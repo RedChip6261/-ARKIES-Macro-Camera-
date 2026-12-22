@@ -4,7 +4,7 @@ on:
     branches: [main]
   workflow_dispatch:
 permissions:
-  contents: read
+  contents: write
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -48,3 +48,10 @@ jobs:
           if-no-files-found: error
       - name: Lint
         run: gradle :app:lintDebug --stacktrace
+      - name: Publish verified APK release
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk ARKIES-Macro.apk
+          gh release create "v${GITHUB_RUN_NUMBER}" ARKIES-Macro.apk --target "$GITHUB_SHA" --title "ARKIES Macro build ${GITHUB_RUN_NUMBER}" --notes "Verified debug APK. Signing continuity is not guaranteed; this is a test build."
