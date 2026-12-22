@@ -16,8 +16,7 @@ public final class ImagingEngine {
   return new Analysis(percentile(hist,count,.05f),percentile(hist,count,.5f),percentile(hist,count,.95f));
  }
  private static int percentile(int[] h,int n,float p){int sum=0;for(int i=0;i<256;i++){sum+=h[i];if(sum>=n*p)return i;}return 255;}
- public static Bitmap process(Bitmap input){
-  Analysis a=analyze(input);
+ public static Bitmap process(Bitmap input,Analysis a){
   float lift=Math.max(0,Math.min(.12f,(105-a.midtones)/700f));
   float protect=Math.max(0,Math.min(.12f,(a.highlights-225)/250f));
   Bitmap out=Bitmap.createBitmap(input.getWidth(),input.getHeight(),Bitmap.Config.ARGB_8888);

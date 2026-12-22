@@ -21,16 +21,26 @@ public final class FiveLevelEngine {
  }
  // Level 3: fail-safe bypass until a validated segmentation model is available.
  public static Bitmap level3(Bitmap src){return src;}
- // Level 4: adaptive tone and restrained color grading.
- public static Bitmap level4(Bitmap src){Bitmap out=ImagingEngine.process(src);DetailEngine.enhance(out,.65f);return out;}
- // Level 5: reject excessive new highlight/shadow clipping.
+ // Level 4: tone and color use whole-image statistics, so strips match.
+ public static Bitmap level4(Bitmap src,ImagingEngine.Analysis scene){Bitmap out=ImagingEngine.process(src,scene);DetailEngine.enhance(out,.65f);return out;}
+ // Level 5: reject excessive new highlight/shadow clipping (checked on the whole image).
  private static float clipped(Bitmap b){int n=0,k=0,step=Math.max(1,Math.max(b.getWidth(),b.getHeight())/512);for(int y=0;y<b.getHeight();y+=step)for(int x=0;x<b.getWidth();x+=step){int l=luma(b.getPixel(x,y));if(l<=2||l>=253)k++;n++;}return k/(float)Math.max(1,n);}
- public static boolean level5(Bitmap original,Bitmap output){return original.getWidth()==output.getWidth()&&original.getHeight()==output.getHeight()&&clipped(output)<=clipped(original)+.015f;}
- public static Bitmap process(Bitmap input){
-  ImagingEngine.Analysis scene=level1(input);
-  Bitmap clean=scene.midtones<90?level2(input):input;
-  Bitmap result=null;
-  try{result=level4(level3(clean));if(!level5(input,result)){result.recycle();return input.copy(Bitmap.Config.ARGB_8888,false);}return result;}
-  finally{if(clean!=input&&clean!=result)clean.recycle();}
+ private static final int STRIP=256,PAD=2;
+ // Processes a mutable bitmap in place. Returns false if the result must be discarded.
+ public static boolean processInPlace(Bitmap image){
+  ImagingEngine.Analysis scene=level1(image);float before=clipped(image);
+  int w=image.getWidth(),h=image.getHeight();int[] saved=new int[w*PAD];
+  for(int y=0;y<h;y+=STRIP){
+   int rows=Math.min(STRIP,h-y),top=Math.max(0,y-PAD),bottom=Math.min(h,y+rows+PAD),n=bottom-top;
+   int[] px=new int[w*n];image.getPixels(px,0,w,0,top,w,n);
+   if(y>0)System.arraycopy(saved,0,px,0,w*PAD); // original rows, not the processed ones
+   if(y+rows<h)System.arraycopy(px,w*(y+rows-PAD-top),saved,0,w*PAD);
+   Bitmap strip=Bitmap.createBitmap(w,n,Bitmap.Config.ARGB_8888);strip.setPixels(px,0,w,0,0,w,n);
+   Bitmap clean=scene.midtones<90?level2(strip):strip;
+   Bitmap out=level4(level3(clean),scene);
+   out.getPixels(px,0,w,0,y-top,w,rows);image.setPixels(px,0,w,0,y,w,rows);
+   out.recycle();if(clean!=strip)clean.recycle();strip.recycle();
+  }
+  return clipped(image)<=before+.015f;
  }
 }

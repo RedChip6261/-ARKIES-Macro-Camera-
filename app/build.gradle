@@ -3,6 +3,15 @@ def buildNumber = Integer.parseInt(System.getenv('GITHUB_RUN_NUMBER') ?: '2')
 android {
     namespace = 'com.arkies.macro'
     compileSdk = 35
+    def keystore = System.getenv('ARKIES_KEYSTORE')
+    if (keystore) {
+        signingConfigs { debug {
+            storeFile file(keystore)
+            storePassword System.getenv('ARKIES_KEYSTORE_PASSWORD')
+            keyAlias 'arkies'
+            keyPassword System.getenv('ARKIES_KEYSTORE_PASSWORD')
+        } }
+    }
     defaultConfig {
         applicationId = 'com.arkies.macro'
         minSdk = 29
