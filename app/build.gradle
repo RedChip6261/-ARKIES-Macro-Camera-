@@ -1,3 +1,13 @@
 plugins { id 'com.android.application' }
-android { namespace 'com.arkies.macro'; compileSdk 35
- defaultConfig { applicationId 'com.arkies.macro'; minSdk 29; targetSdk 35; versionCode (System.getenv('GITHUB_RUN_NUMBER') ?: '2').toInteger(); versionName '2.' + (System.getenv('GITHUB_RUN_NUMBER') ?: '2') } }
+def buildNumber = Integer.parseInt(System.getenv('GITHUB_RUN_NUMBER') ?: '2')
+android {
+    namespace = 'com.arkies.macro'
+    compileSdk = 35
+    defaultConfig {
+        applicationId = 'com.arkies.macro'
+        minSdk = 29
+        targetSdk = 35
+        versionCode = buildNumber
+        versionName = "2.${buildNumber}".toString()
+    }
+}
