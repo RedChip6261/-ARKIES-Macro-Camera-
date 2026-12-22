@@ -4,12 +4,16 @@ import android.graphics.Bitmap;
 
 /**
  * Full-resolution macro pipeline. Work is done in padded strips so a 50 MP capture never needs a
- * second full-frame buffer. Order: white balance, linear tone map, local contrast, denoise,
- * detail recovery, then a clipping guard.
+ * second full-frame buffer.
+ *
+ * <p>Order: white balance and linear tone map, denoise, local contrast, detail recovery, then a
+ * clipping guard. Denoise runs before local contrast so the contrast step cannot amplify noise or
+ * JPEG block edges into visible squares. The pad is wide enough for the widest blur in the detail
+ * stage, so no strip seams appear.
  */
 public final class ImagingEngine {
     private static final int STRIP = 192;
-    private static final int PAD = 10;
+    private static final int PAD = 20;
 
     private ImagingEngine() {}
 
@@ -29,15 +33,15 @@ public final class ImagingEngine {
         }
 
         public static Settings natural() {
-            return new Settings(0.5f, 0.5f, 0.55f, 0.5f, 0.45f);
+            return new Settings(0.5f, 0.5f, 0.45f, 0.6f, 0.4f);
         }
 
         public static Settings vivid() {
-            return new Settings(0.8f, 0.95f, 0.45f, 0.8f, 0.8f);
+            return new Settings(0.8f, 0.95f, 0.4f, 0.85f, 0.7f);
         }
 
         public static Settings macroDetail() {
-            return new Settings(0.7f, 0.75f, 0.7f, 1f, 0.7f);
+            return new Settings(0.7f, 0.75f, 0.6f, 1f, 0.65f);
         }
 
         /** Low-contrast, colour-faithful base for later editing. */
@@ -84,9 +88,9 @@ public final class ImagingEngine {
         ToneMapper tone = new ToneMapper(scene, wb, settings.tone, settings.colour);
         LocalContrast local = settings.local > 0.01f ? LocalContrast.build(image, 8, 2.5f) : null;
         float noise = Math.max(0.004f, scene.noise);
-        float denoise = Pixel.clamp01(settings.denoise * (0.3f + noise * 26f));
-        float detail = settings.detail * (1f - 0.25f * denoise);
-        float localBlend = 0.45f * settings.local;
+        float denoise = Math.min(0.85f, Pixel.clamp01(settings.denoise * (0.25f + noise * 20f)));
+        float detail = settings.detail * (1f - 0.2f * denoise);
+        float localBlend = 0.4f * settings.local;
 
         int[] buffer = null;
         for (int y = 0; y < h; y += STRIP) {
@@ -99,8 +103,8 @@ public final class ImagingEngine {
 
             image.getPixels(buffer, 0, w, 0, top, w, n);
             tone.apply(buffer, w * n);
-            if (local != null) local.apply(buffer, w, n, top, w, h, localBlend);
             if (denoise > 0.05f) Denoiser.apply(buffer, w, n, denoise, noise);
+            if (local != null) local.apply(buffer, w, n, top, w, h, localBlend);
             if (detail > 0.05f) DetailEnhancer.apply(buffer, w, n, detail);
             image.setPixels(buffer, (y - top) * w, w, 0, y, w, rows);
         }
