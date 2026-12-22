@@ -22,6 +22,10 @@ Offline Android Camera2 camera for close-up and macro photography. No paid APIs,
 - **PRO**: manual focus slider, exposure compensation, live ISO, shutter and focus score readouts.
 - **Focus peaking** overlay for manual macro focus. Peaking and the histogram share one YUV
   analysis stream and one worker thread, so neither stalls preview.
+- **Auto frame**: the `FRAME` button next to the shutter cycles off / guide / guide + crop. The
+  guide draws a suggested box around the sharpest part of the scene and follows it as you move.
+  In `FRAME + CROP` the saved photo is cropped to that box with a small margin. The original JPEG
+  is still saved untouched, and the found box uses the same analysis stream as peaking.
 - Preset import/export, gallery thumbnail and an update checker for the public releases.
 
 ## Imaging pipeline (`com.arkies.macro.imaging`)
@@ -61,5 +65,6 @@ artifact and runs lint.
 ## Status
 
 Code builds and lint passes in CI. Device tests still pending: preview, capture, macro focus
-distances, focus stacking on real subjects, peaking accuracy, latency and peak memory. All thresholds
-are provisional until measured on a device. The repository never stores signing secrets.
+distances, focus stacking on real subjects, peaking accuracy, auto frame accuracy, latency and peak
+memory. All thresholds are provisional until measured on a device. The repository never stores
+signing secrets.
