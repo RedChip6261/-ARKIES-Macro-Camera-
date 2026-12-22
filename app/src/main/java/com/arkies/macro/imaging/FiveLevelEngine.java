@@ -22,7 +22,7 @@ public final class FiveLevelEngine {
  // Level 3: fail-safe bypass until a validated segmentation model is available.
  public static Bitmap level3(Bitmap src){return src;}
  // Level 4: adaptive tone and restrained color grading.
- public static Bitmap level4(Bitmap src){return ImagingEngine.process(src);}
+ public static Bitmap level4(Bitmap src){Bitmap out=ImagingEngine.process(src);DetailEngine.enhance(out,.65f);return out;}
  // Level 5: reject excessive new highlight/shadow clipping.
  private static float clipped(Bitmap b){int n=0,k=0,step=Math.max(1,Math.max(b.getWidth(),b.getHeight())/512);for(int y=0;y<b.getHeight();y+=step)for(int x=0;x<b.getWidth();x+=step){int l=luma(b.getPixel(x,y));if(l<=2||l>=253)k++;n++;}return k/(float)Math.max(1,n);}
  public static boolean level5(Bitmap original,Bitmap output){return original.getWidth()==output.getWidth()&&original.getHeight()==output.getHeight()&&clipped(output)<=clipped(original)+.015f;}
