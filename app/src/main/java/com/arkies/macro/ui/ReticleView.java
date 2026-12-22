@@ -4,13 +4,18 @@ import android.animation.ValueAnimator;
 import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
+import android.graphics.DashPathEffect;
 import android.graphics.Paint;
+import android.graphics.Path;
 import android.graphics.Rect;
 import android.graphics.RectF;
 import android.view.View;
 import android.view.animation.DecelerateInterpolator;
 
-/** Viewfinder overlay: composition grid styles, corner frame, focus reticle and focus peaking. */
+/**
+ * Viewfinder overlay: composition grid styles, corner frame, focus reticle, focus peaking and the
+ * auto frame guide that follows the subject.
+ */
 public final class ReticleView extends View {
     public static final int STATE_IDLE = 0;
     public static final int STATE_FOCUSING = 1;
@@ -37,6 +42,18 @@ public final class ReticleView extends View {
     private ValueAnimator animator;
     private Bitmap peaks;
     private float peakRotation = 90f;
+
+    private final RectF autoBox = new RectF(0.18f, 0.18f, 0.82f, 0.82f);
+    private final RectF autoTarget = new RectF(autoBox);
+    private final RectF autoPixel = new RectF();
+    private final Path autoPath = new Path();
+    private final Paint autoText = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final DashPathEffect autoDash = new DashPathEffect(
+            new float[]{6 * density(), 6 * density()}, 0f);
+    private boolean autoOn;
+    private boolean autoHasBox;
+    private boolean autoCrop;
+    private float autoAspect = 4f / 3f;
 
     public ReticleView(Context context) {
         super(context);
@@ -82,6 +99,44 @@ public final class ReticleView extends View {
         invalidate();
     }
 
+    private float density() {
+        return getResources().getDisplayMetrics().density;
+    }
+
+    /** @param crop true when the frame is also used to crop the saved photo. */
+    public void setAutoFrame(boolean on, boolean crop) {
+        autoOn = on;
+        autoCrop = crop;
+        if (!on) autoHasBox = false;
+        invalidate();
+    }
+
+    /**
+     * Moves the guide toward the new subject box. Coordinates are 0..1 of the upright preview.
+     *
+     * @param aspect width / height of the upright preview, used to keep the box shape true.
+     */
+    public void setAutoFrameBox(float[] box, float aspect) {
+        if (box == null || box.length < 4 || !autoOn) return;
+        if (aspect > 0.1f) autoAspect = aspect;
+        autoTarget.set(box[0], box[1], box[2], box[3]);
+        if (!autoHasBox) {
+            autoBox.set(autoTarget);
+            autoHasBox = true;
+        } else {
+            autoBox.left += (autoTarget.left - autoBox.left) * 0.35f;
+            autoBox.top += (autoTarget.top - autoBox.top) * 0.35f;
+            autoBox.right += (autoTarget.right - autoBox.right) * 0.35f;
+            autoBox.bottom += (autoTarget.bottom - autoBox.bottom) * 0.35f;
+        }
+        invalidate();
+    }
+
+    public void clearAutoFrameBox() {
+        autoHasBox = false;
+        invalidate();
+    }
+
     public void setPeaks(Bitmap bitmap, float rotation) {
         if (peaks != null && peaks != bitmap && !peaks.isRecycled()) peaks.recycle();
         peaks = bitmap;
@@ -105,7 +160,75 @@ public final class ReticleView extends View {
         drawFrame(canvas, w, h);
         drawGrid(canvas, w, h);
         drawPeaks(canvas, w, h);
+        drawAutoFrame(canvas, w, h);
         drawReticle(canvas, w, h);
+    }
+
+    private void drawAutoFrame(Canvas canvas, int w, int h) {
+        if (!autoOn || !autoHasBox) return;
+
+        float imgW = 1000f;
+        float imgH = imgW / Math.max(0.25f, autoAspect);
+        float scale = Math.max(w / imgW, h / imgH);
+        float boxW = imgW * scale;
+        float boxH = imgH * scale;
+        float originX = (w - boxW) / 2f;
+        float originY = (h - boxH) / 2f;
+        float left = Math.max(0f, originX + autoBox.left * boxW);
+        float top = Math.max(0f, originY + autoBox.top * boxH);
+        float right = Math.min(w, originX + autoBox.right * boxW);
+        float bottom = Math.min(h, originY + autoBox.bottom * boxH);
+        if (right - left < 8 * density || bottom - top < 8 * density) return;
+        autoPixel.set(left, top, right, bottom);
+
+        int accent = autoCrop ? Ui.MACRO : Ui.ACCENT;
+        float radius = 14 * density;
+
+        autoPath.reset();
+        autoPath.setFillType(Path.FillType.EVEN_ODD);
+        autoPath.addRect(0f, 0f, w, h, Path.Direction.CW);
+        autoPath.addRoundRect(autoPixel, radius, radius, Path.Direction.CW);
+        paint.setStyle(Paint.Style.FILL);
+        paint.setColor(0x40000000);
+        canvas.drawPath(autoPath, paint);
+
+        paint.setStyle(Paint.Style.STROKE);
+        paint.setStrokeWidth(Math.max(1f, density * 1.2f));
+        paint.setColor((accent & 0x00ffffff) | 0x66000000);
+        paint.setPathEffect(autoDash);
+        canvas.drawRoundRect(autoPixel, radius, radius, paint);
+        paint.setPathEffect(null);
+
+        paint.setStrokeCap(Paint.Cap.ROUND);
+        paint.setStrokeWidth(Math.max(1.6f, density * 2.2f));
+        paint.setColor(accent);
+        float arm = Math.min(26 * density, Math.min(right - left, bottom - top) * 0.28f);
+        // Eight corner marks, so the suggested frame reads like a crop box.
+        canvas.drawLine(left, top, left + arm, top, paint);
+        canvas.drawLine(left, top, left, top + arm, paint);
+        canvas.drawLine(right, top, right - arm, top, paint);
+        canvas.drawLine(right, top, right, top + arm, paint);
+        canvas.drawLine(left, bottom, left + arm, bottom, paint);
+        canvas.drawLine(left, bottom, left, bottom - arm, paint);
+        canvas.drawLine(right, bottom, right - arm, bottom, paint);
+        canvas.drawLine(right, bottom, right, bottom - arm, paint);
+        paint.setStrokeCap(Paint.Cap.BUTT);
+
+        autoText.setTextSize(8.5f * density);
+        autoText.setTypeface(android.graphics.Typeface.create("sans-serif-medium",
+                android.graphics.Typeface.BOLD));
+        autoText.setLetterSpacing(0.12f);
+        String label = autoCrop ? "AUTO FRAME · CROP" : "AUTO FRAME";
+        float textWidth = autoText.measureText(label);
+        float labelY = top - 7 * density;
+        if (labelY < 12 * density) labelY = top + 16 * density;
+        float pillLeft = Math.max(2 * density, Math.min(w - textWidth - 14 * density, left));
+        paint.setStyle(Paint.Style.FILL);
+        paint.setColor(0x8c000000);
+        canvas.drawRoundRect(pillLeft, labelY - 11 * density, pillLeft + textWidth + 12 * density,
+                labelY + 4 * density, 6 * density, 6 * density, paint);
+        autoText.setColor(accent);
+        canvas.drawText(label, pillLeft + 6 * density, labelY, autoText);
     }
 
     private void drawFrame(Canvas canvas, int w, int h) {
