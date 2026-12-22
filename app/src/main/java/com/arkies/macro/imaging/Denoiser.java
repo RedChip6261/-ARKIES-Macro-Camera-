@@ -1,11 +1,15 @@
 package com.arkies.macro.imaging;
 
 /**
- * Edge-aware denoise. Luma runs through a self-guided filter (strong smoothing on flat areas,
- * almost none on edges) and chroma is smoothed separately in YCoCg, which kills colour noise
- * without softening macro detail.
+ * Edge-aware denoise on Gaussian means.
+ *
+ * <p>Luma runs through a self-guided filter: flat areas get strong smoothing, structure keeps
+ * almost all of its contrast. Chroma is smoothed separately in YCoCg, which removes colour noise
+ * without softening macro texture. The smoothing is capped so fine fibre and shell detail stays.
  */
 final class Denoiser {
+    private static final float GAIN_CAP = 0.8f;
+
     private Denoiser() {}
 
     static void apply(int[] pixels, int w, int h, float strength, float noise) {
@@ -32,25 +36,27 @@ final class Denoiser {
             cg[i] = -0.25f * r + 0.5f * g - 0.25f * b;
         }
 
-        float sigma = Math.max(0.9f, noise * 255f * 1.3f);
-        float eps = sigma * sigma;
+        float sigma = Math.max(0.85f, noise * 255f * 1.2f);
+        float eps = sigma * sigma * 0.9f;
+        float blend = Math.min(GAIN_CAP, strength);
 
-        Filters.boxBlur(y, mean, tmp, w, h, 2);
+        Filters.gaussianBlur(y, mean, tmp, w, h, 1.7f);
         for (int i = 0; i < n; i++) square[i] = y[i] * y[i];
-        Filters.boxBlur(square, variance, tmp, w, h, 2);
+        Filters.gaussianBlur(square, variance, tmp, w, h, 1.7f);
         for (int i = 0; i < n; i++) {
             float m = mean[i];
             float v = Math.max(0f, variance[i] - m * m);
             float a = v / (v + eps);
-            guided[i] = a * y[i] + (1f - a) * m;
+            guided[i] = m + a * (y[i] - m);
         }
-        Filters.boxBlur(guided, smooth, tmp, w, h, 2);
-        for (int i = 0; i < n; i++) y[i] += (smooth[i] - y[i]) * strength;
+        Filters.gaussianBlur(guided, smooth, tmp, w, h, 1.7f);
+        for (int i = 0; i < n; i++) y[i] += (smooth[i] - y[i]) * blend;
 
-        float chroma = 0.35f + 0.65f * strength;
-        Filters.boxBlur(co, smooth, tmp, w, h, 2);
+        // Colour noise lives in a lower band than detail, so chroma can be smoothed harder.
+        float chroma = Math.min(0.85f, 0.3f + 0.7f * strength);
+        Filters.gaussianBlur(co, smooth, tmp, w, h, 1.9f);
         for (int i = 0; i < n; i++) co[i] += (smooth[i] - co[i]) * chroma;
-        Filters.boxBlur(cg, smooth, tmp, w, h, 2);
+        Filters.gaussianBlur(cg, smooth, tmp, w, h, 1.9f);
         for (int i = 0; i < n; i++) cg[i] += (smooth[i] - cg[i]) * chroma;
 
         for (int i = 0; i < n; i++) {
