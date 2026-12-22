@@ -6,17 +6,24 @@ import android.media.Image;
 import java.nio.ByteBuffer;
 
 /**
- * Focus peaking plus a live focus score and luma histogram.
+ * Focus peaking, a live focus score, a luma histogram and the auto frame subject box.
  *
  * <p>The score is the mean absolute Laplacian of the preview luma. It rises as the subject comes
  * into focus, so it works with manual macro focus where phase detection has nothing to lock on.
+ *
+ * <p>The same detail energy gives the auto frame: the blocks with the most texture are the subject,
+ * and their outer edge becomes a suggested frame.
  */
 public final class PeakingAnalyzer {
     public static final int BINS = 64;
+    /** Coarse grid used to find the subject for the auto frame. */
+    public static final int BLOCK_COLS = 16;
+    public static final int BLOCK_ROWS = 12;
 
     private final int[] marks;
     private final int[] luma;
     private final int[] histogram = new int[BINS];
+    private final int[] blocks = new int[BLOCK_COLS * BLOCK_ROWS];
     private final int width;
     private final int height;
 
@@ -31,11 +38,14 @@ public final class PeakingAnalyzer {
         public final Bitmap peaks;
         public final int[] histogram;
         public final float focus;
+        /** Suggested subject frame as {left, top, right, bottom} in 0..1, or null. */
+        public final float[] subject;
 
-        Result(Bitmap peaks, int[] histogram, float focus) {
+        Result(Bitmap peaks, int[] histogram, float focus, float[] subject) {
             this.peaks = peaks;
             this.histogram = histogram;
             this.focus = focus;
+            this.subject = subject;
         }
     }
 
@@ -77,17 +87,24 @@ public final class PeakingAnalyzer {
 
         long sum = 0L;
         int count = 0;
+        java.util.Arrays.fill(blocks, 0);
         for (int y = 1; y < h - 1; y++) {
             int base = y * w;
+            int blockRow = Math.min(BLOCK_ROWS - 1, y * BLOCK_ROWS / h) * BLOCK_COLS;
             for (int x = 1; x < w - 1; x++) {
-                sum += Math.abs(laplacian(luma, base + x, w));
+                int lap = Math.abs(laplacian(luma, base + x, w));
+                sum += lap;
+                blocks[blockRow + Math.min(BLOCK_COLS - 1, x * BLOCK_COLS / w)] += lap;
                 count++;
             }
         }
         float mean = count == 0 ? 0f : (float) sum / count;
         float threshold = Math.max(8f, mean * 2.4f);
+        float[] subject = detectSubject();
 
-        if (!wantPeaks) return new Result(null, histogram.clone(), Math.max(0f, Math.min(1f, mean / 26f)));
+        if (!wantPeaks) {
+            return new Result(null, histogram.clone(), Math.max(0f, Math.min(1f, mean / 26f)), subject);
+        }
 
         java.util.Arrays.fill(marks, 0);
         for (int y = 1; y < h - 1; y++) {
@@ -105,7 +122,42 @@ public final class PeakingAnalyzer {
         Bitmap bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
         bitmap.setPixels(marks, 0, w, 0, 0, w, h);
         float focus = Math.max(0f, Math.min(1f, mean / 26f));
-        return new Result(bitmap, histogram.clone(), focus);
+        return new Result(bitmap, histogram.clone(), focus, subject);
+    }
+
+    /**
+     * Finds the textured part of the preview, which is the subject most of the time.
+     *
+     * @return {left, top, right, bottom} in 0..1, or null when nothing stands out.
+     */
+    private float[] detectSubject() {
+        int peak = 0;
+        for (int value : blocks) if (value > peak) peak = value;
+        if (peak <= 0) return null;
+
+        int threshold = Math.max(1, Math.round(peak * 0.30f));
+        int leftCol = BLOCK_COLS;
+        int topRow = BLOCK_ROWS;
+        int rightCol = -1;
+        int bottomRow = -1;
+        for (int row = 0; row < BLOCK_ROWS; row++) {
+            for (int col = 0; col < BLOCK_COLS; col++) {
+                if (blocks[row * BLOCK_COLS + col] < threshold) continue;
+                if (col < leftCol) leftCol = col;
+                if (col > rightCol) rightCol = col;
+                if (row < topRow) topRow = row;
+                if (row > bottomRow) bottomRow = row;
+            }
+        }
+        if (rightCol < leftCol || bottomRow < topRow) return null;
+
+        float left = leftCol / (float) BLOCK_COLS;
+        float top = topRow / (float) BLOCK_ROWS;
+        float right = (rightCol + 1) / (float) BLOCK_COLS;
+        float bottom = (bottomRow + 1) / (float) BLOCK_ROWS;
+        // A box over almost the whole frame says nothing useful, so skip it.
+        if (right - left > 0.90f && bottom - top > 0.90f) return null;
+        return new float[]{left, top, right, bottom};
     }
 
     private static int laplacian(int[] values, int index, int width) {
