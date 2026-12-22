@@ -8,9 +8,11 @@ import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.ImageFormat;
 import android.graphics.Matrix;
+import android.graphics.Paint;
 import android.graphics.Rect;
 import android.graphics.SurfaceTexture;
 import android.graphics.Typeface;
@@ -100,6 +102,8 @@ public class MainActivity extends Activity {
             ReticleView.GRID_OFF, ReticleView.GRID_THIRDS,
             ReticleView.GRID_GOLDEN, ReticleView.GRID_CROSS};
     private static final int[] TIMER_STEPS = {0, 3, 10};
+    private static final String[] AUTO_FRAME_LABELS = {"OFF", "GUIDE", "FRAME + CROP"};
+    private static final String[] AUTO_FRAME_BADGES = {"", "GUIDE", "CROP"};
 
     private Ui kit;
     private final Handler main = new Handler(Looper.getMainLooper());
@@ -127,6 +131,7 @@ public class MainActivity extends Activity {
     private IconToggle timerToggle;
     private IconToggle histToggle;
     private IconToggle lensToggle;
+    private IconToggle frameToggle;
     private final IconToggle[] modeToggles = new IconToggle[MODE_LABELS.length];
     private final List<TextView> zoomChips = new ArrayList<>();
 
@@ -156,6 +161,9 @@ public class MainActivity extends Activity {
     private int timerIndex;
     private float focusScore;
     private boolean stackRunning;
+    private int autoFrameMode;
+    private float[] autoFrameSensor;
+    private Size analysisSize;
     private int stackTarget = 4;
     private int bracketFrames = 4;
     private int quality = 2;
@@ -229,6 +237,7 @@ public class MainActivity extends Activity {
         histogramOn = prefs.getBoolean("histogram", false);
         flashMode = clamp(prefs.getInt("flash", 0), 0, 2);
         timerIndex = clamp(prefs.getInt("timer", 0), 0, TIMER_STEPS.length - 1);
+        autoFrameMode = clamp(prefs.getInt("autoFrame", 0), 0, AUTO_FRAME_LABELS.length - 1);
 
         Window window = getWindow();
         window.setStatusBarColor(Color.TRANSPARENT);
@@ -257,6 +266,7 @@ public class MainActivity extends Activity {
 
         reticleView = new ReticleView(this);
         reticleView.setGridStyle(GRID_STYLES[gridStyle]);
+        reticleView.setAutoFrame(autoFrameMode > 0, autoFrameMode == 2);
         stage.addView(reticleView, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
 
@@ -464,12 +474,16 @@ public class MainActivity extends Activity {
         shutterButton.setOnClickListener(v -> onShutter());
         shutterRow.addView(shutterButton, Ui.lp(kit.dp(90), kit.dp(90), 0f));
 
-        FrameLayout rightSlot = new FrameLayout(this);
+        LinearLayout rightSlot = kit.row(Gravity.CENTER_VERTICAL | Gravity.END);
+        frameToggle = toggle(R.drawable.ic_frame, "FRAME", this::cycleAutoFrame);
+        frameToggle.setAccent(Ui.ACCENT);
+        LinearLayout.LayoutParams frameLp = new LinearLayout.LayoutParams(kit.dp(50), kit.dp(50));
+        frameLp.rightMargin = kit.dp(2);
+        rightSlot.addView(frameToggle, frameLp);
+
         lensToggle = toggle(R.drawable.ic_flip, "LENS", this::chooseLens);
         lensToggle.setAccent(Ui.ACCENT);
-        FrameLayout.LayoutParams lensLp = new FrameLayout.LayoutParams(kit.dp(56), kit.dp(54),
-                Gravity.CENTER_VERTICAL | Gravity.END);
-        rightSlot.addView(lensToggle, lensLp);
+        rightSlot.addView(lensToggle, new LinearLayout.LayoutParams(kit.dp(50), kit.dp(50)));
         shutterRow.addView(rightSlot, Ui.lp(0, kit.dp(88), 1f));
         bottom.addView(shutterRow, shutterLp);
 
@@ -610,6 +624,10 @@ public class MainActivity extends Activity {
             timerToggle.setBadge(TIMER_STEPS[timerIndex] == 0 ? "" : TIMER_STEPS[timerIndex] + "s");
         }
         if (histToggle != null) histToggle.setOn(histogramOn);
+        if (frameToggle != null) {
+            frameToggle.setOn(autoFrameMode != 0);
+            frameToggle.setBadge(AUTO_FRAME_BADGES[autoFrameMode]);
+        }
         for (int i = 0; i < modeToggles.length; i++) {
             if (modeToggles[i] != null) modeToggles[i].setOn(i == mode);
         }
@@ -748,12 +766,14 @@ public class MainActivity extends Activity {
 
             Size[] yuvSizes = map.getOutputSizes(ImageFormat.YUV_420_888);
             if (yuvSizes != null && yuvSizes.length > 0) {
-                Size peakSize = pickPeakSize(yuvSizes);
+                analysisSize = pickPeakSize(yuvSizes);
                 if (peakReader != null) peakReader.close();
-                peakReader = ImageReader.newInstance(peakSize.getWidth(), peakSize.getHeight(),
+                peakReader = ImageReader.newInstance(analysisSize.getWidth(), analysisSize.getHeight(),
                         ImageFormat.YUV_420_888, 2);
-                peakingAnalyzer = new PeakingAnalyzer(peakSize.getWidth(), peakSize.getHeight());
+                peakingAnalyzer = new PeakingAnalyzer(analysisSize.getWidth(), analysisSize.getHeight());
                 peakReader.setOnImageAvailableListener(this::onPeakFrame, main);
+            } else {
+                analysisSize = null;
             }
 
             if (previewSurface != null) previewSurface.release();
@@ -1150,6 +1170,96 @@ public class MainActivity extends Activity {
         return ((sensor == null ? 0 : sensor) - rotation + 360) % 360;
     }
 
+    // ------------------------------------------------------------- auto frame
+
+    private void cycleAutoFrame() {
+        setAutoFrameMode((autoFrameMode + 1) % AUTO_FRAME_LABELS.length);
+    }
+
+    private void setAutoFrameMode(int value) {
+        autoFrameMode = clamp(value, 0, AUTO_FRAME_LABELS.length - 1);
+        getPreferences(MODE_PRIVATE).edit().putInt("autoFrame", autoFrameMode).apply();
+        if (autoFrameMode == 0) {
+            autoFrameSensor = null;
+        }
+        reticleView.setAutoFrame(autoFrameMode > 0, autoFrameMode == 2);
+        refreshToggles();
+        if (autoFrameMode > 0 && peakReader == null) {
+            status("Auto frame needs the analysis stream");
+            return;
+        }
+        if (autoFrameMode == 0) {
+            status("Auto frame off");
+        } else if (autoFrameMode == 1) {
+            status("Auto frame guide on · box follows the subject");
+        } else {
+            status("Auto frame on · photo is cropped to the box");
+        }
+    }
+
+    private void showAutoFrameSheet() {
+        Sheet.show(this, "Auto frame", "Box follows the sharpest part of the scene",
+                new String[]{"Off", "Guide only", "Guide and crop"},
+                new int[]{R.drawable.ic_close, R.drawable.ic_frame, R.drawable.ic_aspect},
+                new String[]{"", "live box", "crop on save"}, autoFrameMode,
+                this::setAutoFrameMode);
+    }
+
+    /** Turns a box from the sensor-side analysis stream into upright preview coordinates. */
+    private static float[] rotateBox(float[] box, float rotationDegrees) {
+        float left = box[0];
+        float top = box[1];
+        float right = box[2];
+        float bottom = box[3];
+        int angle = ((Math.round(rotationDegrees / 90f) * 90) % 360 + 360) % 360;
+        switch (angle) {
+            case 90:
+                return new float[]{1f - bottom, left, 1f - top, right};
+            case 180:
+                return new float[]{1f - right, 1f - bottom, 1f - left, 1f - top};
+            case 270:
+                return new float[]{top, 1f - right, bottom, 1f - left};
+            default:
+                return new float[]{left, top, right, bottom};
+        }
+    }
+
+    /** Crops the saved photo to the auto frame box. Returns null when no crop is made. */
+    private Bitmap autoFrameCrop(Bitmap source) {
+        if (source == null || autoFrameMode != 2 || autoFrameSensor == null) return null;
+        int width = source.getWidth();
+        int height = source.getHeight();
+        if (width < 16 || height < 16) return null;
+
+        float left = Math.max(0f, autoFrameSensor[0]);
+        float top = Math.max(0f, autoFrameSensor[1]);
+        float right = Math.min(1f, autoFrameSensor[2]);
+        float bottom = Math.min(1f, autoFrameSensor[3]);
+        if (right - left < 0.02f || bottom - top < 0.02f) return null;
+
+        float margin = 0.12f;
+        float cx = (left + right) / 2f;
+        float cy = (top + bottom) / 2f;
+        float halfW = Math.max(0.12f, (right - left) / 2f * (1f + margin));
+        float halfH = Math.max(0.12f, (bottom - top) / 2f * (1f + margin));
+
+        int x = clamp(Math.round((cx - halfW) * width), 0, width - 8);
+        int y = clamp(Math.round((cy - halfH) * height), 0, height - 8);
+        int w = clamp(Math.round(2f * halfW * width), 8, width - x);
+        int h = clamp(Math.round(2f * halfH * height), 8, height - y);
+        if (w >= width * 0.985f && h >= height * 0.985f) return null;
+        try {
+            // createBitmap with a subset returns an immutable bitmap, so draw into a fresh copy.
+            Bitmap out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+            Canvas canvas = new Canvas(out);
+            canvas.drawBitmap(source, new Rect(x, y, x + w, y + h), new Rect(0, 0, w, h),
+                    new Paint(Paint.FILTER_BITMAP_FLAG));
+            return out;
+        } catch (Exception | OutOfMemoryError e) {
+            return null;
+        }
+    }
+
     // --------------------------------------------------------------- peaking
 
     private void setPeaking(boolean enabled) {
@@ -1165,7 +1275,8 @@ public class MainActivity extends Activity {
 
     private void onPeakFrame(ImageReader reader) {
         final boolean wantPeaks = peakingOn;
-        final boolean wantStats = peakingOn || histogramOn || macroMode || mode == MODE_PRO;
+        final boolean wantFrame = autoFrameMode > 0;
+        final boolean wantStats = wantPeaks || histogramOn || macroMode || mode == MODE_PRO || wantFrame;
         final Image image = reader.acquireLatestImage();
         if (image == null) return;
         if (!wantPeaks && !wantStats) {
@@ -1200,6 +1311,18 @@ public class MainActivity extends Activity {
                 focusScore = output.focus;
                 if (histogramOn && histogramView != null && output.histogram != null) {
                     histogramView.setData(output.histogram, output.focus);
+                }
+                if (wantFrame && output.subject != null) {
+                    autoFrameSensor = output.subject;
+                    float[] display = rotateBox(output.subject, rotation);
+                    float aspect = 4f / 3f;
+                    if (analysisSize != null && analysisSize.getHeight() > 0) {
+                        boolean quarter = Math.round(rotation / 90f) % 2 != 0;
+                        float uw = analysisSize.getWidth();
+                        float uh = analysisSize.getHeight();
+                        aspect = quarter ? uh / uw : uw / uh;
+                    }
+                    if (reticleView != null) reticleView.setAutoFrameBox(display, aspect);
                 }
                 updateMeter();
             });
@@ -1450,8 +1573,14 @@ public class MainActivity extends Activity {
                     return;
                 }
 
-                final Bitmap working = decodeJpeg(bytes);
-                if (working == null) throw new IOException("JPEG decode failed");
+                Bitmap decoded = decodeJpeg(bytes);
+                if (decoded == null) throw new IOException("JPEG decode failed");
+                Bitmap framed = autoFrameCrop(decoded);
+                if (framed != null && framed != decoded) {
+                    decoded.recycle();
+                }
+                final Bitmap working = framed != null ? framed : decoded;
+                final boolean cropped = framed != null && framed != decoded;
                 image = working;
 
                 ImagingEngine.Report report = ImagingEngine.process(working, currentSettings());
@@ -1463,9 +1592,14 @@ public class MainActivity extends Activity {
                 });
                 writeOrientation(uri, orientation);
 
-                final String note = report.accepted
-                        ? "Photo and original saved"
-                        : "Original saved; " + report.note;
+                final String note;
+                if (!report.accepted) {
+                    note = "Original saved; " + report.note;
+                } else if (cropped) {
+                    note = "Auto frame photo and original saved";
+                } else {
+                    note = "Photo and original saved";
+                }
                 main.post(() -> {
                     status(note);
                     setThumbnail(uri);
@@ -1660,28 +1794,30 @@ public class MainActivity extends Activity {
     }
 
     private void showTuning() {
-        String[] labels = {"Image quality", "Focus stack frames", "Camera lens", "Macro presets",
-                "Import preset", "Export preset", "Check for updates", "About ARKIES"};
-        int[] icons = {R.drawable.ic_tune, R.drawable.ic_stack, R.drawable.ic_flip,
-                R.drawable.ic_bookmark, R.drawable.ic_download, R.drawable.ic_aspect,
-                R.drawable.ic_download, R.drawable.ic_info};
-        String[] values = {QUALITY_LABELS[quality], bracketFrames + " frames", cameraId,
-                "", "", "", "", ""};
+        String[] labels = {"Auto frame", "Image quality", "Focus stack frames", "Camera lens",
+                "Macro presets", "Import preset", "Export preset", "Check for updates", "About ARKIES"};
+        int[] icons = {R.drawable.ic_frame, R.drawable.ic_tune, R.drawable.ic_stack,
+                R.drawable.ic_flip, R.drawable.ic_bookmark, R.drawable.ic_download,
+                R.drawable.ic_aspect, R.drawable.ic_download, R.drawable.ic_info};
+        String[] values = {AUTO_FRAME_LABELS[autoFrameMode], QUALITY_LABELS[quality],
+                bracketFrames + " frames", cameraId, "", "", "", "", ""};
         Sheet.show(this, "ARKIES tuning", "Everything stays on this device", labels, icons, values,
                 -1, which -> {
                     if (which == 0) {
-                        showQualitySheet();
+                        showAutoFrameSheet();
                     } else if (which == 1) {
-                        showFramesSheet();
+                        showQualitySheet();
                     } else if (which == 2) {
-                        chooseLens();
+                        showFramesSheet();
                     } else if (which == 3) {
-                        showPresets();
+                        chooseLens();
                     } else if (which == 4) {
-                        pickPreset(false);
+                        showPresets();
                     } else if (which == 5) {
-                        pickPreset(true);
+                        pickPreset(false);
                     } else if (which == 6) {
+                        pickPreset(true);
+                    } else if (which == 7) {
                         checkUpdate();
                     } else {
                         showAbout();
@@ -1854,7 +1990,11 @@ public class MainActivity extends Activity {
         tapRegion = null;
         lastAfState = -1;
         focusScore = 0f;
-        if (reticleView != null) reticleView.clearPeaks();
+        autoFrameSensor = null;
+        if (reticleView != null) {
+            reticleView.clearPeaks();
+            reticleView.clearAutoFrameBox();
+        }
         if (histogramView != null) histogramView.clear();
         if (shutterButton != null) {
             shutterButton.setBusy(false);
