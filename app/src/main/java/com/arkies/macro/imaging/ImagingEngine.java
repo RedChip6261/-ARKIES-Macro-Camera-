@@ -1,39 +1,132 @@
 package com.arkies.macro.imaging;
+
 import android.graphics.Bitmap;
-import android.graphics.Color;
+
+/**
+ * Full-resolution macro pipeline. Work is done in padded strips so a 50 MP capture never needs a
+ * second full-frame buffer. Order: white balance, linear tone map, local contrast, denoise,
+ * detail recovery, then a clipping guard.
+ */
 public final class ImagingEngine {
- private ImagingEngine(){}
- public static final class Analysis {
-  public final float shadows,midtones,highlights;
-  Analysis(float s,float m,float h){shadows=s;midtones=m;highlights=h;}
- }
- private static int lum(int p){return (54*Color.red(p)+183*Color.green(p)+19*Color.blue(p))>>8;}
- private static int clamp(float x){return Math.max(0,Math.min(255,Math.round(x)));}
- public static Analysis analyze(Bitmap image){
-  int[] hist=new int[256];int count=0;
-  int step=Math.max(1,Math.max(image.getWidth(),image.getHeight())/512);
-  for(int y=0;y<image.getHeight();y+=step)for(int x=0;x<image.getWidth();x+=step){hist[lum(image.getPixel(x,y))]++;count++;}
-  return new Analysis(percentile(hist,count,.05f),percentile(hist,count,.5f),percentile(hist,count,.95f));
- }
- private static int percentile(int[] h,int n,float p){int sum=0;for(int i=0;i<256;i++){sum+=h[i];if(sum>=n*p)return i;}return 255;}
- public static Bitmap process(Bitmap input,Analysis a){
-  float lift=Math.max(0,Math.min(.12f,(105-a.midtones)/700f));
-  float protect=Math.max(0,Math.min(.12f,(a.highlights-225)/250f));
-  Bitmap out=Bitmap.createBitmap(input.getWidth(),input.getHeight(),Bitmap.Config.ARGB_8888);
-  int[] row=new int[input.getWidth()];
-  for(int y=0;y<input.getHeight();y++){
-   input.getPixels(row,0,row.length,0,y,row.length,1);
-   for(int x=0;x<row.length;x++){
-    int p=row[x];float l=lum(p)/255f;
-    float target=l+lift*4*l*(1-l)*(1-l)-protect*l*l*(1-l);
-    float delta=(target-l)*255;
-    float r=Color.red(p),g=Color.green(p),b=Color.blue(p),gray=lum(p);
-    float sat=1+.06f*(1-Math.max(r,Math.max(g,b))/255f);
-    float rr=gray+(r-gray)*sat+delta,gg=gray+(g-gray)*sat+delta,bb=gray+(b-gray)*sat+delta;
-    row[x]=Color.argb(Color.alpha(p),clamp(rr),clamp(gg),clamp(bb));
-   }
-   out.setPixels(row,0,row.length,0,y,row.length,1);
-  }
-  return out;
- }
+    private static final int STRIP = 192;
+    private static final int PAD = 10;
+
+    private ImagingEngine() {}
+
+    public static final class Settings {
+        public final float tone;
+        public final float colour;
+        public final float denoise;
+        public final float detail;
+        public final float local;
+
+        public Settings(float tone, float colour, float denoise, float detail, float local) {
+            this.tone = tone;
+            this.colour = colour;
+            this.denoise = denoise;
+            this.detail = detail;
+            this.local = local;
+        }
+
+        public static Settings natural() {
+            return new Settings(0.5f, 0.5f, 0.55f, 0.5f, 0.45f);
+        }
+
+        public static Settings vivid() {
+            return new Settings(0.8f, 0.95f, 0.45f, 0.8f, 0.8f);
+        }
+
+        public static Settings macroDetail() {
+            return new Settings(0.7f, 0.75f, 0.7f, 1f, 0.7f);
+        }
+
+        /** Low-contrast, colour-faithful base for later editing. */
+        public static Settings studio() {
+            return new Settings(0.3f, 0.35f, 0.35f, 0.45f, 0.25f);
+        }
+
+        public static Settings off() {
+            return new Settings(0f, 0f, 0f, 0f, 0f);
+        }
+    }
+
+    public static final class Report {
+        public boolean accepted = true;
+        public float clipBefore;
+        public float clipAfter;
+        public String note = "";
+    }
+
+    public static Report process(Bitmap image, Settings settings) {
+        if (image == null || settings == null) throw new IllegalArgumentException("Image and settings required");
+        if (!image.isMutable()) throw new IllegalArgumentException("Mutable bitmap required");
+
+        Report report = new Report();
+        int w = image.getWidth();
+        int h = image.getHeight();
+        if (w < 16 || h < 16) {
+            report.accepted = false;
+            report.note = "Image too small";
+            return report;
+        }
+
+        SceneAnalysis scene = SceneAnalysis.measure(image);
+        report.clipBefore = clipped(image);
+        report.clipAfter = report.clipBefore;
+
+        if (settings.tone <= 0.01f && settings.denoise <= 0.01f
+                && settings.detail <= 0.01f && settings.local <= 0.01f) {
+            report.note = "Enhancement off";
+            return report;
+        }
+
+        float[] wb = WhiteBalance.estimate(image, scene);
+        ToneMapper tone = new ToneMapper(scene, wb, settings.tone, settings.colour);
+        LocalContrast local = settings.local > 0.01f ? LocalContrast.build(image, 8, 2.5f) : null;
+        float noise = Math.max(0.004f, scene.noise);
+        float denoise = Pixel.clamp01(settings.denoise * (0.3f + noise * 26f));
+        float detail = settings.detail * (1f - 0.25f * denoise);
+        float localBlend = 0.45f * settings.local;
+
+        int[] buffer = null;
+        for (int y = 0; y < h; y += STRIP) {
+            int rows = Math.min(STRIP, h - y);
+            int top = Math.max(0, y - PAD);
+            int bottom = Math.min(h, y + rows + PAD);
+            int n = bottom - top;
+            int need = w * n;
+            if (buffer == null || buffer.length < need) buffer = new int[need];
+
+            image.getPixels(buffer, 0, w, 0, top, w, n);
+            tone.apply(buffer, w * n);
+            if (local != null) local.apply(buffer, w, n, top, w, h, localBlend);
+            if (denoise > 0.05f) Denoiser.apply(buffer, w, n, denoise, noise);
+            if (detail > 0.05f) DetailEnhancer.apply(buffer, w, n, detail);
+            image.setPixels(buffer, (y - top) * w, w, 0, y, w, rows);
+        }
+
+        report.clipAfter = clipped(image);
+        report.accepted = report.clipAfter <= report.clipBefore + 0.02f;
+        if (!report.accepted) report.note = "Clipping guard rejected the result";
+        return report;
+    }
+
+    private static float clipped(Bitmap image) {
+        int w = image.getWidth();
+        int h = image.getHeight();
+        int step = Math.max(1, Math.max(w, h) / 512);
+        int[] row = new int[w];
+        long count = 0;
+        long total = 0;
+        for (int y = 0; y < h; y += step) {
+            image.getPixels(row, 0, w, 0, y, w, 1);
+            for (int x = 0; x < w; x += step) {
+                int p = row[x];
+                int l = (54 * ((p >> 16) & 0xff) + 183 * ((p >> 8) & 0xff) + 19 * (p & 0xff)) >> 8;
+                if (l <= 1 || l >= 254) count++;
+                total++;
+            }
+        }
+        return total == 0 ? 0f : (float) count / total;
+    }
 }
